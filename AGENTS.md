@@ -1,10 +1,10 @@
 # Agent notes
 
-Daily US equity bars: one Massive grouped request per market date lands as Parquet plus a manifest on S3, Snowflake loads it into `MARKET.RAW`, dbt builds `STAGING` and `MARTS`, and local Airflow runs extract, load, then `dbt build`.
+`README.md` is the system description. Change this file only when a command or a contract below changes.
 
 ## Commands
 
-Python 3.14 with pip in one repo-root `.venv` (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python` elsewhere). No uv, Poetry, or `pip install .`.
+Python 3.14, one repo-root `.venv`. No uv, Poetry, lock file, or `pip install .`. CI uses the runner Python and the same two installs.
 
 ```text
 python -m pip install -r requirements.txt
@@ -14,26 +14,21 @@ python -m ruff format --check
 python -m pytest
 ```
 
-dbt runs from `transform/` and always needs `--profiles-dir .`:
+From `transform/`:
 
 ```text
 dbt deps --profiles-dir .
+dbt parse --profiles-dir .
 dbt build --profiles-dir .
 ```
 
-## Always
+`dbt parse` needs no warehouse. `dbt build` runs against Snowflake. Keep `dbt-core` and `dbt-snowflake` on 1.12.x.
 
-- Do not read `.env`. It holds secrets.
-- There is no `src/`, `lib/`, or `utils/`. Search `extract/`, `load/`, `dags/`, and `transform/` before adding a function.
+## Contracts
 
-## Topic guides
-
-Read the guide that matches the task:
-
-- [Repository layout and docs policy](docs/agents/repository.md) - what each folder does, where README and these guides fit, and when to update them
-- [Python environment and dependencies](docs/agents/dependencies.md) - venv, pin locations, dbt packages
-- [Pipeline contracts](docs/agents/pipeline-contracts.md) - extract, load, and dbt rules that code must not weaken
-- [Code style](docs/agents/code-style.md)
-- [Testing](docs/agents/testing.md)
-- [Security and secrets](docs/agents/security.md)
-- [Local Airflow](docs/agents/airflow-local.md) - Docker image, compose mounts, key mount
+- Do not read `.env`. `.env.example` lists names only. `transform/profiles.yml` uses `env_var` only. dbt reads a gitignored `transform/.env` link to the root `.env`. Region is `AWS_DEFAULT_REGION` only.
+- No `src/`, `lib/`, or `utils/`. Search `extract/`, `load/`, `dags/`, and `transform/` before adding a function. Leave `extract/__init__.py` empty.
+- One grouped Massive request per market date. Extract and load drop no rows and rename no columns. Cleansing stays in SQL. Call `load_local_env()` once at the start of `main`, before any getter. Database, schema, tables, stage, file format, and `bronze/daily_bars` stay hard-coded.
+- Do not dedupe silver. `generate_schema_name` returns the custom schema as-is. Gold is `dim_date`, `dim_ticker`, and one fact `fact_daily_bar` with session measures on that fact. `dollar_volume` is `close * volume`.
+- pytest must not open live S3, Massive, or Snowflake. Lock those contracts in tests rather than internal structure.
+- Do not add the `massive` package, a second venv, or looser pins for Airflow.
