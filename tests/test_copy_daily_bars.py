@@ -206,7 +206,10 @@ def test_good_load_runs_delete_copy_update_count_merge_and_commits() -> None:
 
     update_sql, update_params = cursor.calls[2]
     assert "WHERE trade_date IS NULL" in update_sql
-    assert 'TO_DATE(TO_TIMESTAMP_NTZ("t", 3)) = %(trade_date)s' in update_sql
+    assert (
+        "TO_DATE(CONVERT_TIMEZONE('UTC', 'America/New_York', "
+        'TO_TIMESTAMP_NTZ("t", 3))) = %(trade_date)s'
+    ) in update_sql
     assert update_params == {"trade_date": FRIDAY}
 
     merge_params = cursor.calls[4][1]
@@ -511,3 +514,12 @@ def test_bootstrap_sets_quoted_identifiers_before_daily_bars_table() -> None:
     alter = text.index("ALTER SESSION SET QUOTED_IDENTIFIERS_IGNORE_CASE = FALSE")
     create = text.index("CREATE TABLE IF NOT EXISTS MARKET.RAW.DAILY_BARS")
     assert alter < create
+
+
+def test_bootstrap_locks_loader_names() -> None:
+    text = Path("snowflake/bootstrap.sql").read_text(encoding="utf-8")
+    assert "CREATE WAREHOUSE IF NOT EXISTS LOAD_WH" in text
+    assert "CREATE USER IF NOT EXISTS LOADER_USER" in text
+    assert "GRANT ROLE LOADER TO USER LOADER_USER" in text
+    assert "<warehouse>" not in text
+    assert "<loader-user>" not in text

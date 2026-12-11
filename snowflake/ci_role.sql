@@ -1,6 +1,7 @@
 -- Snowflake identity for CI dbt unit tests.
 -- Run this file by hand as a user who can assume ACCOUNTADMIN.
--- Run snowflake/bootstrap.sql first. The grants below target MARKET.RAW,
+-- Run snowflake/bootstrap.sql first. Section 1 creates warehouse LOAD_WH
+-- and user LOADER_USER. The grants below target MARKET.RAW,
 -- MARKET.STAGING, and MARKET.MARTS, and those schemas must already exist.
 --
 -- The script does not print or store a private key, a passphrase, or an

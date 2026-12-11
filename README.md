@@ -56,7 +56,7 @@ The parameters are `adjusted=false` and `include_otc=false`. Massive split-adjus
 | `t` | Bar timestamp, epoch milliseconds | int |
 | `n` | Transaction count | int |
 
-These nine columns are always on the file. Extra keys the API sends stay in the Parquet object and are not RAW columns. `trade_date` is not in the file. The partition is the date requested, and the loader sets `trade_date` from `t`. That timestamp is the 16:00 New York close, which falls on the session date in UTC, so the expression is `TO_DATE(TO_TIMESTAMP_NTZ("t", 3))`. Every copied row must fall on the requested date.
+These nine columns are always on the file. Extra keys the API sends stay in the Parquet object and are not RAW columns. `trade_date` is not in the file. The partition is the date requested, and the loader sets `trade_date` from `t`. That timestamp is epoch milliseconds. The session date is the America/New_York calendar date of that instant, `TO_DATE(CONVERT_TIMEZONE('UTC', 'America/New_York', TO_TIMESTAMP_NTZ("t", 3)))`. A 16:00 New York close stays on the session date in UTC. A 20:00 New York stamp during Eastern Standard Time is 01:00 UTC the next morning. Every copied row must fall on the requested date.
 
 ## Bronze
 

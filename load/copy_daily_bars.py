@@ -219,15 +219,20 @@ def copy_daily_bars(trade_date: date) -> None:
             # trade_date as null and this statement sets it. Limit the UPDATE
             # to null rows whose derived date is this trade_date so a stray
             # null on another day cannot rewrite foreign rows or fail a good
-            # load. t is epoch milliseconds at the 16:00 New York close; NTZ
-            # and scale 3 yield that close's UTC calendar date, which is the
-            # session date.
+            # load. t is epoch milliseconds. The session date is the New York
+            # calendar date of that instant. A 16:00 New York close stays on
+            # that date in UTC. A 20:00 New York stamp in winter is 01:00 UTC
+            # the next day, so the UTC date is not the session date.
+            session_date = (
+                "TO_DATE(CONVERT_TIMEZONE('UTC', 'America/New_York', "
+                'TO_TIMESTAMP_NTZ("t", 3)))'
+            )
             cursor.execute(
-                """
+                f"""
                 UPDATE MARKET.RAW.DAILY_BARS
-                SET trade_date = TO_DATE(TO_TIMESTAMP_NTZ("t", 3))
+                SET trade_date = {session_date}
                 WHERE trade_date IS NULL
-                  AND TO_DATE(TO_TIMESTAMP_NTZ("t", 3)) = %(trade_date)s
+                  AND {session_date} = %(trade_date)s
                 """,
                 {"trade_date": trade_date},
             )
