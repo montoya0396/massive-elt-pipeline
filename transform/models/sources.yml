@@ -6,7 +6,7 @@ version: 2
 
 sources:
   - name: raw
-    database: MARKET
+    database: "{{ env_var('SNOWFLAKE_DATABASE', '') | trim or 'MARKET' }}"
     schema: RAW
     tables:
       - name: DAILY_BARS

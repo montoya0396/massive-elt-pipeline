@@ -29,6 +29,7 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNOWFLAKE_WAREHOUSE", "test-wh")
     monkeypatch.setenv("SNOWFLAKE_ROLE", "LOADER")
     monkeypatch.delenv("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", raising=False)
+    monkeypatch.delenv("SNOWFLAKE_DATABASE", raising=False)
 
 
 def _manifest(
@@ -189,6 +190,7 @@ def test_good_load_runs_delete_copy_update_count_merge_and_commits() -> None:
     assert connection.closed is True
 
     assert connect_kwargs["authenticator"] == "SNOWFLAKE_JWT"
+    assert connect_kwargs["database"] == "MARKET"
     assert connect_kwargs["autocommit"] is False
     assert connect_kwargs["session_parameters"] == {
         "QUERY_TAG": "daily_bars_load",
@@ -449,6 +451,56 @@ def test_non_loaded_copy_includes_missing_first_error() -> None:
     assert connection.committed is False
     assert connection.rolled_back is True
     assert "merge" not in _kinds(cursor)
+
+
+@mock_aws
+def test_snowflake_database_override_targets_clone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SNOWFLAKE_DATABASE", "MARKET_CI_42")
+    _put_landing(row_count=1)
+    cursor = FakeCursor(updated=1, dated=1)
+    connection = FakeConnection(cursor)
+    connect_kwargs: dict = {}
+
+    def fake_connect(**kwargs):
+        connect_kwargs.update(kwargs)
+        return connection
+
+    with patch.object(
+        load_mod.snowflake.connector, "connect", side_effect=fake_connect
+    ):
+        copy_daily_bars(FRIDAY)
+
+    assert connect_kwargs["database"] == "MARKET_CI_42"
+    assert _kinds(cursor) == ["delete", "copy", "update", "count", "merge"]
+    for sql, _ in cursor.calls:
+        assert "MARKET_CI_42.RAW." in sql
+        assert "MARKET.RAW." not in sql
+    copy_sql = cursor.calls[1][0]
+    assert "@MARKET_CI_42.RAW.BRONZE_DAILY_BARS" in copy_sql
+    assert "MARKET_CI_42.RAW.DAILY_BARS_PARQUET" in copy_sql
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "database",
+    [
+        "MARKET; DROP DATABASE MARKET",
+        "MARKET.RAW",
+        "123BAD",
+        "MARKET CI",
+    ],
+)
+def test_invalid_snowflake_database_raises_before_connect(
+    monkeypatch: pytest.MonkeyPatch, database: str
+) -> None:
+    monkeypatch.setenv("SNOWFLAKE_DATABASE", database)
+    _put_landing(row_count=1)
+    with patch.object(load_mod.snowflake.connector, "connect") as connect:
+        with pytest.raises(RuntimeError, match="SNOWFLAKE_DATABASE"):
+            copy_daily_bars(FRIDAY)
+        connect.assert_not_called()
 
 
 def test_missing_snowflake_setting_raises(monkeypatch: pytest.MonkeyPatch) -> None:
