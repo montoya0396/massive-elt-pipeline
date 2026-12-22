@@ -236,3 +236,324 @@ jobs:
       - name: dbt unit tests
         working-directory: transform
         run: dbt test --select test_type:unit --profiles-dir .
+
+  snowflake-integration:
+    name: snowflake-integration
+    needs: [python, dbt-unit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Fork pull requests do not receive secrets. Skip there instead of failing
+    # on an empty key. Same-repo pull requests, pushes, and manual runs still run.
+    if: "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ vars.SNOWFLAKE_USER }}
+      SNOWFLAKE_WAREHOUSE: ${{ vars.SNOWFLAKE_WAREHOUSE }}
+      SNOWFLAKE_ROLE: ${{ vars.SNOWFLAKE_ROLE }}
+      # Empty when the key is unencrypted. profiles.yml defaults this to ''.
+      SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY_PASSPHRASE }}
+      CLONE_DB: MARKET_CI_${{ github.run_id }}_${{ github.run_attempt }}
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
+      AWS_DEFAULT_REGION: ${{ vars.AWS_DEFAULT_REGION }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+
+      # Runtime only. dbt-core and dbt-snowflake are in requirements.txt.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      # The PEM is an environment variable on this step only. The script writes
+      # it to a mode-600 file and does not print it. Later steps receive the path.
+      # SNOWFLAKE_DATABASE is the per-run clone so later steps never target MARKET.
+      - name: Write Snowflake private key
+        shell: bash
+        env:
+          SNOWFLAKE_CI_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY }}
+        run: |
+          missing=0
+          if [ -z "${SNOWFLAKE_ACCOUNT-}" ]; then
+            echo "Repository variable SNOWFLAKE_ACCOUNT is empty."
+            missing=1
+          fi
+          if [ -z "${SNOWFLAKE_USER-}" ]; then
+            echo "Repository variable SNOWFLAKE_USER is empty."
+            missing=1
+          fi
+          if [ -z "${SNOWFLAKE_WAREHOUSE-}" ]; then
+            echo "Repository variable SNOWFLAKE_WAREHOUSE is empty."
+            missing=1
+          fi
+          if [ -z "${SNOWFLAKE_ROLE-}" ]; then
+            echo "Repository variable SNOWFLAKE_ROLE is empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          if [ -z "${SNOWFLAKE_CI_PRIVATE_KEY-}" ]; then
+            echo "SNOWFLAKE_CI_PRIVATE_KEY is empty. Set the repository secret to the PEM in secrets/ci_snowflake.p8, including the BEGIN and END lines."
+            exit 1
+          fi
+          case "$SNOWFLAKE_CI_PRIVATE_KEY" in
+            *"BEGIN PRIVATE KEY"*|*"BEGIN ENCRYPTED PRIVATE KEY"*)
+              ;;
+            *)
+              echo "SNOWFLAKE_CI_PRIVATE_KEY has no PKCS#8 PEM header. Paste the whole secrets/ci_snowflake.p8 file, including the BEGIN and END lines."
+              exit 1
+              ;;
+          esac
+          key_path="$RUNNER_TEMP/snowflake.p8"
+          umask 077
+          printf '%s\n' "$SNOWFLAKE_CI_PRIVATE_KEY" | tr -d '\r' > "$key_path"
+          chmod 600 "$key_path"
+          if [ ! -s "$key_path" ]; then
+            echo "SNOWFLAKE_CI_PRIVATE_KEY produced an empty key file."
+            exit 1
+          fi
+          echo "SNOWFLAKE_PRIVATE_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+          echo "SNOWFLAKE_DATABASE=$CLONE_DB" >> "$GITHUB_ENV"
+          echo "Wrote private key to $key_path with mode 600."
+
+      - name: Validate integration configuration
+        shell: bash
+        env:
+          AWS_CI_ACCESS_KEY_ID: ${{ secrets.AWS_CI_ACCESS_KEY_ID }}
+          AWS_CI_SECRET_ACCESS_KEY: ${{ secrets.AWS_CI_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          if [ -z "${S3_BUCKET-}" ]; then
+            echo "S3_BUCKET"
+            missing=1
+          fi
+          if [ -z "${AWS_DEFAULT_REGION-}" ]; then
+            echo "AWS_DEFAULT_REGION"
+            missing=1
+          fi
+          if [ -z "${AWS_CI_ACCESS_KEY_ID-}" ]; then
+            echo "AWS_CI_ACCESS_KEY_ID"
+            missing=1
+          fi
+          if [ -z "${AWS_CI_SECRET_ACCESS_KEY-}" ]; then
+            echo "AWS_CI_SECRET_ACCESS_KEY"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Create clone and clone objects
+        env:
+          # SYSADMIN owns MARKET from bootstrap.sql. It clones MARKET and
+          # grants CI_READER write access on the clone. Loader and dbt steps
+          # keep SNOWFLAKE_ROLE from vars (CI_READER).
+          SNOWFLAKE_ROLE: SYSADMIN
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          import snowflake.connector
+
+          clone_db = os.environ.get("CLONE_DB", "").strip()
+          bucket = os.environ.get("S3_BUCKET", "").strip()
+          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", clone_db):
+              raise SystemExit(f"CLONE_DB {clone_db!r} is not a safe unquoted Snowflake identifier")
+          if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", bucket):
+              raise SystemExit("S3_BUCKET is not a safe bucket name")
+
+          connect_args = {
+              "account": os.environ["SNOWFLAKE_ACCOUNT"],
+              "user": os.environ["SNOWFLAKE_USER"],
+              "authenticator": "SNOWFLAKE_JWT",
+              "private_key_file": os.environ["SNOWFLAKE_PRIVATE_KEY_PATH"],
+              "warehouse": os.environ["SNOWFLAKE_WAREHOUSE"],
+              "role": os.environ["SNOWFLAKE_ROLE"],
+          }
+          passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", "").strip()
+          if passphrase:
+              connect_args["private_key_file_pwd"] = passphrase
+
+          connection = snowflake.connector.connect(**connect_args)
+          try:
+              cursor = connection.cursor()
+              cursor.execute(f"DROP DATABASE IF EXISTS {clone_db}")
+              cursor.execute(f"CREATE DATABASE {clone_db} CLONE MARKET")
+              cursor.execute(
+                  f"CREATE FILE FORMAT IF NOT EXISTS {clone_db}.RAW.DAILY_BARS_PARQUET "
+                  "TYPE = PARQUET"
+              )
+              cursor.execute(
+                  f"CREATE STAGE IF NOT EXISTS {clone_db}.RAW.BRONZE_DAILY_BARS "
+                  f"URL = 's3://{bucket}/bronze/daily_bars/' "
+                  "STORAGE_INTEGRATION = MARKET_LAKE "
+                  f"FILE_FORMAT = {clone_db}.RAW.DAILY_BARS_PARQUET"
+              )
+              cursor.execute(f"GRANT USAGE ON DATABASE {clone_db} TO ROLE CI_READER")
+              cursor.execute(
+                  f"GRANT CREATE TABLE, CREATE VIEW ON SCHEMA {clone_db}.STAGING "
+                  "TO ROLE CI_READER"
+              )
+              cursor.execute(
+                  f"GRANT CREATE TABLE, CREATE VIEW ON SCHEMA {clone_db}.MARTS "
+                  "TO ROLE CI_READER"
+              )
+              cursor.execute(f"GRANT USAGE ON SCHEMA {clone_db}.RAW TO ROLE CI_READER")
+              cursor.execute(
+                  "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "
+                  f"{clone_db}.RAW.DAILY_BARS TO ROLE CI_READER"
+              )
+              cursor.execute(
+                  "GRANT SELECT, INSERT, UPDATE ON TABLE "
+                  f"{clone_db}.RAW.DAILY_BARS_LOADS TO ROLE CI_READER"
+              )
+              cursor.execute(
+                  f"GRANT USAGE ON STAGE {clone_db}.RAW.BRONZE_DAILY_BARS "
+                  "TO ROLE CI_READER"
+              )
+              cursor.execute(
+                  f"GRANT USAGE ON FILE FORMAT {clone_db}.RAW.DAILY_BARS_PARQUET "
+                  "TO ROLE CI_READER"
+              )
+              # Cloned staging/marts tables keep their SYSADMIN owner, so dbt
+              # cannot replace them as CI_READER. Drop them; dbt rebuilds fresh.
+              cursor.execute(
+                  "SELECT TABLE_SCHEMA, TABLE_NAME "
+                  f"FROM {clone_db}.INFORMATION_SCHEMA.TABLES "
+                  "WHERE TABLE_SCHEMA IN ('STAGING', 'MARTS')"
+              )
+              for schema_name, table_name in cursor.fetchall():
+                  cursor.execute(f"DROP TABLE {clone_db}.{schema_name}.{table_name}")
+              cursor.execute(
+                  "SELECT TABLE_SCHEMA, VIEW_NAME "
+                  f"FROM {clone_db}.INFORMATION_SCHEMA.VIEWS "
+                  "WHERE TABLE_SCHEMA IN ('STAGING', 'MARTS')"
+              )
+              for schema_name, view_name in cursor.fetchall():
+                  cursor.execute(f"DROP VIEW {clone_db}.{schema_name}.{view_name}")
+          finally:
+              connection.close()
+          print(f"created clone {clone_db}", flush=True)
+          PY
+
+      - name: Run loader against the clone
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_CI_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_CI_SECRET_ACCESS_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          import snowflake.connector
+          from snowflake.connector import DictCursor
+
+          clone_db = os.environ.get("CLONE_DB", "").strip()
+          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", clone_db):
+              raise SystemExit(f"CLONE_DB {clone_db!r} is not a safe unquoted Snowflake identifier")
+
+          connect_args = {
+              "account": os.environ["SNOWFLAKE_ACCOUNT"],
+              "user": os.environ["SNOWFLAKE_USER"],
+              "authenticator": "SNOWFLAKE_JWT",
+              "private_key_file": os.environ["SNOWFLAKE_PRIVATE_KEY_PATH"],
+              "warehouse": os.environ["SNOWFLAKE_WAREHOUSE"],
+              "role": os.environ["SNOWFLAKE_ROLE"],
+          }
+          passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", "").strip()
+          if passphrase:
+              connect_args["private_key_file_pwd"] = passphrase
+
+          connection = snowflake.connector.connect(**connect_args)
+          try:
+              cursor = connection.cursor(DictCursor)
+              cursor.execute(
+                  f"SELECT MAX(trade_date) AS d FROM {clone_db}.RAW.DAILY_BARS_LOADS "
+                  "WHERE row_count > 0"
+              )
+              row = cursor.fetchone()
+          finally:
+              connection.close()
+
+          trade_date = None
+          if row is not None:
+              for key, value in row.items():
+                  if str(key).lower() == "d":
+                      trade_date = value
+                      break
+          if trade_date is None:
+              raise SystemExit("no landed rows in clone to reload")
+          if hasattr(trade_date, "date"):
+              trade_date = trade_date.date()
+          subprocess.run(
+              [sys.executable, "-m", "load.copy_daily_bars", trade_date.isoformat()],
+              check=True,
+          )
+          PY
+
+      - name: dbt deps
+        working-directory: transform
+        run: dbt deps --profiles-dir .
+
+      - name: dbt build
+        working-directory: transform
+        run: dbt build --profiles-dir .
+
+      - name: dbt source freshness
+        working-directory: transform
+        run: dbt source freshness --profiles-dir .
+
+      - name: Drop clone
+        if: always()
+        env:
+          # The clone is owned by the SYSADMIN role that created it.
+          SNOWFLAKE_ROLE: SYSADMIN
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          import snowflake.connector
+
+          key_path = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PATH", "").strip()
+          if not key_path:
+              raise SystemExit(0)
+
+          clone_db = os.environ.get("CLONE_DB", "").strip()
+          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", clone_db):
+              raise SystemExit(f"CLONE_DB {clone_db!r} is not a safe unquoted Snowflake identifier")
+
+          connect_args = {
+              "account": os.environ["SNOWFLAKE_ACCOUNT"],
+              "user": os.environ["SNOWFLAKE_USER"],
+              "authenticator": "SNOWFLAKE_JWT",
+              "private_key_file": key_path,
+              "warehouse": os.environ["SNOWFLAKE_WAREHOUSE"],
+              "role": os.environ["SNOWFLAKE_ROLE"],
+          }
+          passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", "").strip()
+          if passphrase:
+              connect_args["private_key_file_pwd"] = passphrase
+
+          connection = snowflake.connector.connect(**connect_args)
+          try:
+              cursor = connection.cursor()
+              cursor.execute(f"DROP DATABASE IF EXISTS {clone_db}")
+          finally:
+              connection.close()
+          print(f"dropped clone {clone_db}", flush=True)
+          PY
+

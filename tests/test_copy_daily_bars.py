@@ -575,3 +575,37 @@ def test_bootstrap_locks_loader_names() -> None:
     assert "GRANT ROLE LOADER TO USER LOADER_USER" in text
     assert "<warehouse>" not in text
     assert "<loader-user>" not in text
+
+
+def test_ci_role_quota_covers_integration_runs() -> None:
+    text = Path("snowflake/ci_role.sql").read_text(encoding="utf-8")
+    assert text.count("CREDIT_QUOTA = 5") == 2
+    assert "CREDIT_QUOTA = 2" not in text
+
+
+def test_ci_role_grants_clone_and_stage_usage() -> None:
+    text = Path("snowflake/ci_role.sql").read_text(encoding="utf-8")
+    assert "GRANT CREATE DATABASE ON ACCOUNT TO ROLE CI_READER;" not in text
+    assert "GRANT ROLE SYSADMIN TO USER CI_USER;" in text
+    assert "GRANT USAGE ON INTEGRATION MARKET_LAKE TO ROLE CI_READER;" in text
+    assert (
+        "GRANT USAGE ON STAGE MARKET.RAW.BRONZE_DAILY_BARS TO ROLE CI_READER;" in text
+    )
+    assert (
+        "GRANT USAGE ON FILE FORMAT MARKET.RAW.DAILY_BARS_PARQUET TO ROLE CI_READER;"
+        in text
+    )
+
+
+def test_ci_workflow_runs_snowflake_integration_on_clone() -> None:
+    text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "snowflake-integration:" in text
+    assert "CLONE_DB" in text
+    assert "CLONE MARKET" in text
+    assert "dbt build" in text
+    assert "dbt source freshness" in text
+    assert "DROP DATABASE IF EXISTS" in text
+    assert "if: always()" in text
+    assert "SNOWFLAKE_ROLE: SYSADMIN" in text
+    assert "RAW.DAILY_BARS TO ROLE CI_READER" in text
+    assert "INFORMATION_SCHEMA.TABLES" in text
