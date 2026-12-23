@@ -9,6 +9,7 @@ from pathlib import Path
 import pendulum
 from airflow.sdk import Param, dag, task
 from airflow.timetables.trigger import CronTriggerTimetable
+from alerts import dbt_warnings, failure_callbacks, send_warning
 from trade_dates import resolve_trade_date
 
 REPO_ROOT = Path("/opt/airflow/repo")
@@ -31,6 +32,7 @@ if not (REPO_ROOT / "transform").is_dir():
     default_args={
         "retries": 3,
         "retry_delay": timedelta(minutes=30),
+        "on_failure_callback": failure_callbacks(),
     },
     params={
         "trade_date": Param(
@@ -54,7 +56,12 @@ def daily_market_bars() -> None:
     def extract_bars(trade_date_iso: str) -> str:
         from extract.daily_bars import main
 
-        main([trade_date_iso])
+        new_fields = main([trade_date_iso])
+        if new_fields:
+            send_warning(
+                f"new Massive fields on {trade_date_iso}",
+                ", ".join(new_fields),
+            )
         return trade_date_iso
 
     @task
@@ -79,6 +86,9 @@ def daily_market_bars() -> None:
             cwd=transform_dir,
             check=True,
         )
+        warnings = dbt_warnings(transform_dir / "target")
+        if warnings:
+            send_warning("dbt warnings", "\n".join(warnings))
 
     trade_date_iso = resolve_date()
     run_dbt(load_bars(extract_bars(trade_date_iso)))

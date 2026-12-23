@@ -179,6 +179,17 @@ A zero open still produces `dollar_change_from_open`. A zero prior close still p
 
 `daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` and `dbt source freshness` once. `massive_schema_canary` runs at 05:30 America/New_York, Tuesday through Saturday, validates the live Massive payload schema for the date `daily_market_bars` will process, and writes nothing.
 
+## Alerts
+
+A task that still fails after retries emails `ALERT_EMAIL_TO`. New Massive fields and dbt `warn` results send a warning email and do not fail the task. Alerting is off when `ALERT_EMAIL_TO` is blank. Recipients may be comma-separated.
+
+Gmail SMTP uses an app password and STARTTLS on port 587 (`disable_ssl` true, `disable_tls` false):
+
+```text
+ALERT_EMAIL_TO=you@example.com
+AIRFLOW_CONN_SMTP_DEFAULT={"conn_type": "smtp", "host": "smtp.gmail.com", "port": 587, "login": "you@gmail.com", "password": "<16-char app password>", "extra": {"from_email": "you@gmail.com", "disable_ssl": true, "disable_tls": false}}
+```
+
 ## Scope
 
 The daily path is built: extract, the RAW load, staging, the marts, the daily run, and backfill.

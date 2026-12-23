@@ -679,3 +679,17 @@ def test_dbt_data_quality_and_freshness_wiring() -> None:
     backfill = Path("dags/backfill_market_bars.py").read_text(encoding="utf-8")
     assert '"source", "freshness"' in daily
     assert '"source", "freshness"' in backfill
+
+
+def test_dag_alerts_use_smtp_callbacks_not_deprecated_email() -> None:
+    for name in (
+        "daily_market_bars.py",
+        "backfill_market_bars.py",
+        "massive_schema_canary.py",
+    ):
+        text = Path("dags", name).read_text(encoding="utf-8")
+        assert '"on_failure_callback": failure_callbacks()' in text
+        assert "email_on_failure" not in text
+    env_example = Path(".env.example").read_text(encoding="utf-8")
+    assert "ALERT_EMAIL_TO=" in env_example
+    assert "AIRFLOW_CONN_SMTP_DEFAULT=" in env_example

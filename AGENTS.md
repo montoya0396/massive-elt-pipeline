@@ -32,3 +32,4 @@ dbt build --profiles-dir .
 - Do not dedupe silver. `generate_schema_name` returns the custom schema as-is. Gold is `dim_date`, `dim_ticker`, and one fact `fact_daily_bar` with session measures on that fact. `dollar_volume` is `close * volume`.
 - pytest must not open live S3, Massive, or Snowflake. Lock those contracts in tests rather than internal structure.
 - Do not add the `massive` package, a second venv, or looser pins for Airflow.
+- Alerts use the SMTP provider connection `smtp_default` and `ALERT_EMAIL_TO`. Do not use deprecated `email_on_failure`.

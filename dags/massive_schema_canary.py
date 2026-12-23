@@ -17,6 +17,7 @@ from datetime import timedelta
 import pendulum
 from airflow.sdk import dag, task
 from airflow.timetables.trigger import CronTriggerTimetable
+from alerts import failure_callbacks, send_warning
 from trade_dates import resolve_trade_date
 
 
@@ -32,6 +33,7 @@ from trade_dates import resolve_trade_date
     default_args={
         "retries": 3,
         "retry_delay": timedelta(minutes=30),
+        "on_failure_callback": failure_callbacks(),
     },
     tags=["market", "canary"],
 )
@@ -47,6 +49,10 @@ def massive_schema_canary() -> None:
         new_fields = validate_bars_schema(payload["results"])
         if new_fields:
             print(f"schema drift warning: new fields {new_fields}")
+            send_warning(
+                f"new Massive fields on {trade_date.isoformat()}",
+                ", ".join(new_fields),
+            )
         return new_fields
 
     check_schema()
