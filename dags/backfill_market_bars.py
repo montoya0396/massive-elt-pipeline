@@ -1,7 +1,8 @@
 """Manual sequential backfill for a calendar date range.
 
 Walks start_date..end_date one day at a time (extract then load), then runs
-dbt build once. Never uses Airflow logical_date for market dates.
+dbt build and dbt source freshness once. Never uses Airflow logical_date
+for market dates.
 
 Do not run this DAG for a trade_date that the daily DAG is currently processing.
 If the loop fails mid-range, re-trigger with start_date at the failed date

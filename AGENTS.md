@@ -20,9 +20,10 @@ From `transform/`:
 dbt deps --profiles-dir .
 dbt parse --profiles-dir .
 dbt build --profiles-dir .
+dbt source freshness --profiles-dir .
 ```
 
-`dbt parse` needs no warehouse. `dbt build` runs against Snowflake. Keep `dbt-core` and `dbt-snowflake` on 1.12.x.
+`dbt parse` needs no warehouse. `dbt build` and `dbt source freshness` run against Snowflake. Keep `dbt-core` and `dbt-snowflake` on 1.12.x.
 
 ## Contracts
 
