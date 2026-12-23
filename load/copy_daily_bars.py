@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import warnings
 from datetime import UTC, date, datetime
 
@@ -30,6 +31,7 @@ _SNOWFLAKE_SETTINGS = (
     "SNOWFLAKE_WAREHOUSE",
     "SNOWFLAKE_ROLE",
 )
+_UNQUOTED_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
 
 def _s3_object(operation, bucket: str, key: str) -> dict:
@@ -56,6 +58,15 @@ def _required_setting(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise RuntimeError(f"{name} is not set")
+    return value
+
+
+def _snowflake_database() -> str:
+    value = os.environ.get("SNOWFLAKE_DATABASE", "").strip() or "MARKET"
+    if not _UNQUOTED_IDENTIFIER.fullmatch(value):
+        raise RuntimeError(
+            f"SNOWFLAKE_DATABASE {value!r} is not a safe unquoted Snowflake identifier"
+        )
     return value
 
 
@@ -140,6 +151,7 @@ def copy_daily_bars(trade_date: date) -> None:
         )
 
     settings = {name: _required_setting(name) for name in _SNOWFLAKE_SETTINGS}
+    database = _snowflake_database()
     passphrase = os.environ.get("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", "").strip()
     connect_args = {
         "account": settings["SNOWFLAKE_ACCOUNT"],
@@ -148,7 +160,7 @@ def copy_daily_bars(trade_date: date) -> None:
         "private_key_file": settings["SNOWFLAKE_PRIVATE_KEY_PATH"],
         "warehouse": settings["SNOWFLAKE_WAREHOUSE"],
         "role": settings["SNOWFLAKE_ROLE"],
-        "database": "MARKET",
+        "database": database,
         "schema": "RAW",
         "autocommit": False,
         "session_parameters": {
@@ -168,7 +180,8 @@ def copy_daily_bars(trade_date: date) -> None:
         try:
             cursor = connection.cursor(DictCursor)
             cursor.execute(
-                "DELETE FROM MARKET.RAW.DAILY_BARS WHERE trade_date = %(trade_date)s",
+                f"DELETE FROM {database}.RAW.DAILY_BARS "
+                "WHERE trade_date = %(trade_date)s",
                 {"trade_date": trade_date},
             )
             bars_file = f"trade_date={trade_date.isoformat()}/bars.parquet"
@@ -176,10 +189,10 @@ def copy_daily_bars(trade_date: date) -> None:
             # the DELETE above would wipe the day.
             cursor.execute(
                 f"""
-                COPY INTO MARKET.RAW.DAILY_BARS
-                FROM @MARKET.RAW.BRONZE_DAILY_BARS
+                COPY INTO {database}.RAW.DAILY_BARS
+                FROM @{database}.RAW.BRONZE_DAILY_BARS
                 FILES = ('{bars_file}')
-                FILE_FORMAT = (FORMAT_NAME = 'MARKET.RAW.DAILY_BARS_PARQUET')
+                FILE_FORMAT = (FORMAT_NAME = '{database}.RAW.DAILY_BARS_PARQUET')
                 MATCH_BY_COLUMN_NAME = CASE_SENSITIVE
                 INCLUDE_METADATA = (extracted_at = METADATA$FILE_LAST_MODIFIED)
                 FORCE = TRUE
@@ -229,7 +242,7 @@ def copy_daily_bars(trade_date: date) -> None:
             )
             cursor.execute(
                 f"""
-                UPDATE MARKET.RAW.DAILY_BARS
+                UPDATE {database}.RAW.DAILY_BARS
                 SET trade_date = {session_date}
                 WHERE trade_date IS NULL
                   AND {session_date} = %(trade_date)s
@@ -256,9 +269,9 @@ def copy_daily_bars(trade_date: date) -> None:
                 )
 
             cursor.execute(
-                """
+                f"""
                 SELECT COUNT_IF(trade_date = %(trade_date)s) AS dated
-                FROM MARKET.RAW.DAILY_BARS
+                FROM {database}.RAW.DAILY_BARS
                 """,
                 {"trade_date": trade_date},
             )
@@ -277,8 +290,8 @@ def copy_daily_bars(trade_date: date) -> None:
                 )
 
             cursor.execute(
-                """
-                MERGE INTO MARKET.RAW.DAILY_BARS_LOADS AS loads
+                f"""
+                MERGE INTO {database}.RAW.DAILY_BARS_LOADS AS loads
                 USING (
                     SELECT
                         %(trade_date)s AS trade_date,

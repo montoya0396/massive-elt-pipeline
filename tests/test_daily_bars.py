@@ -17,6 +17,7 @@ from extract.daily_bars import (
     build_bars_table,
     fetch_grouped_daily_bars,
     main,
+    validate_bars_schema,
 )
 
 # Checked against the module XNYS calendar: Friday is a session, Saturday is not.
@@ -228,3 +229,138 @@ def test_existing_object_survives_failed_fetch() -> None:
         assert added.call_count == 1
         body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
     assert body == original
+
+
+def test_validate_bars_schema_empty_returns_empty_list() -> None:
+    assert validate_bars_schema([]) == []
+
+
+def test_validate_bars_schema_missing_required_field_raises() -> None:
+    bar = _bar()
+    del bar["o"]
+    with pytest.raises(RuntimeError) as caught:
+        validate_bars_schema([bar])
+    assert str(caught.value) == "schema drift: missing required fields o"
+
+
+def test_validate_bars_schema_key_missing_on_one_bar_is_allowed() -> None:
+    first = _bar()
+    del first["o"]
+    assert validate_bars_schema([first, _bar()]) == []
+
+
+def test_validate_bars_schema_optional_keys_may_be_absent() -> None:
+    bar = _bar()
+    del bar["vw"]
+    del bar["n"]
+    assert validate_bars_schema([bar]) == []
+
+
+def test_validate_bars_schema_ticker_and_timestamp_keys_are_distinct() -> None:
+    bar = _bar()
+    del bar["T"]
+    with pytest.raises(RuntimeError) as caught:
+        validate_bars_schema([bar])
+    assert str(caught.value) == "schema drift: missing required fields T"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "type_name"),
+    [
+        ("o", "1.5", "str"),
+        ("o", True, "bool"),
+        ("t", "1710460800000", "str"),
+        ("n", 1.5, "float"),
+        ("T", 1, "int"),
+    ],
+)
+def test_validate_bars_schema_type_change_raises(
+    field: str, value: object, type_name: str
+) -> None:
+    bar = _bar()
+    bar[field] = value
+    with pytest.raises(RuntimeError) as caught:
+        validate_bars_schema([bar])
+    assert (
+        str(caught.value)
+        == f"schema drift: wrong types for fields {field} ({type_name})"
+    )
+
+
+def test_validate_bars_schema_multiple_problems_named_together() -> None:
+    first = _bar()
+    first["o"] = "1.5"
+    first["T"] = 1
+    del first["c"]
+    second = _bar()
+    second["o"] = True
+    del second["c"]
+    with pytest.raises(RuntimeError) as caught:
+        validate_bars_schema([first, second])
+    assert str(caught.value) == (
+        "schema drift: missing required fields c; "
+        "wrong types for fields T (int), o (bool/str)"
+    )
+
+
+def test_validate_bars_schema_null_standard_fields_allowed() -> None:
+    bar = _bar()
+    for name in ("T", "o", "h", "l", "c", "v", "vw", "t", "n"):
+        bar[name] = None
+    assert validate_bars_schema([bar]) == []
+
+
+def test_validate_bars_schema_integral_float_timestamp_allowed() -> None:
+    bar = _bar()
+    bar["t"] = 1710460800000.0
+    assert validate_bars_schema([bar]) == []
+
+
+def test_validate_bars_schema_extra_key_returns_new_fields() -> None:
+    assert validate_bars_schema([{**_bar(), "otc": True}]) == ["otc"]
+
+
+@responses.activate
+def test_main_extra_key_is_preserved_and_returned(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket=BUCKET)
+        added = _add(FRIDAY, _ok([{**_bar(), "otc": True}]))
+        new_fields = main([FRIDAY.isoformat()])
+        assert added.call_count == 1
+        _assert_request(added.calls[0].request, FRIDAY)
+
+        prefix = f"bronze/daily_bars/trade_date={FRIDAY.isoformat()}"
+        parquet_body = s3.get_object(Bucket=BUCKET, Key=f"{prefix}/bars.parquet")[
+            "Body"
+        ].read()
+
+    table = pq.read_table(io.BytesIO(parquet_body))
+    assert table.column("otc").to_pylist() == [True]
+    assert new_fields == ["otc"]
+    captured = capsys.readouterr().out
+    assert "schema drift warning: new fields ['otc']" in captured
+    assert f"s3://{BUCKET}/{prefix}/bars.parquet" in captured
+    assert f"s3://{BUCKET}/{prefix}/manifest.json" in captured
+
+
+@responses.activate
+def test_main_schema_drift_does_not_overwrite_s3() -> None:
+    key = f"bronze/daily_bars/trade_date={FRIDAY.isoformat()}/bars.parquet"
+    original = b"previous-good-object"
+    bar = _bar()
+    del bar["o"]
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket=BUCKET)
+        s3.put_object(Bucket=BUCKET, Key=key, Body=original)
+        added = _add(FRIDAY, _ok([bar]))
+        with pytest.raises(RuntimeError, match="^schema drift: missing required"):
+            main([FRIDAY.isoformat()])
+        assert added.call_count == 1
+        body = s3.get_object(Bucket=BUCKET, Key=key)["Body"].read()
+        listed = s3.list_objects_v2(Bucket=BUCKET).get("Contents", [])
+    assert body == original
+    assert [obj["Key"] for obj in listed] == [key]

@@ -29,6 +29,7 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNOWFLAKE_WAREHOUSE", "test-wh")
     monkeypatch.setenv("SNOWFLAKE_ROLE", "LOADER")
     monkeypatch.delenv("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", raising=False)
+    monkeypatch.delenv("SNOWFLAKE_DATABASE", raising=False)
 
 
 def _manifest(
@@ -189,6 +190,7 @@ def test_good_load_runs_delete_copy_update_count_merge_and_commits() -> None:
     assert connection.closed is True
 
     assert connect_kwargs["authenticator"] == "SNOWFLAKE_JWT"
+    assert connect_kwargs["database"] == "MARKET"
     assert connect_kwargs["autocommit"] is False
     assert connect_kwargs["session_parameters"] == {
         "QUERY_TAG": "daily_bars_load",
@@ -451,6 +453,56 @@ def test_non_loaded_copy_includes_missing_first_error() -> None:
     assert "merge" not in _kinds(cursor)
 
 
+@mock_aws
+def test_snowflake_database_override_targets_clone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SNOWFLAKE_DATABASE", "MARKET_CI_42")
+    _put_landing(row_count=1)
+    cursor = FakeCursor(updated=1, dated=1)
+    connection = FakeConnection(cursor)
+    connect_kwargs: dict = {}
+
+    def fake_connect(**kwargs):
+        connect_kwargs.update(kwargs)
+        return connection
+
+    with patch.object(
+        load_mod.snowflake.connector, "connect", side_effect=fake_connect
+    ):
+        copy_daily_bars(FRIDAY)
+
+    assert connect_kwargs["database"] == "MARKET_CI_42"
+    assert _kinds(cursor) == ["delete", "copy", "update", "count", "merge"]
+    for sql, _ in cursor.calls:
+        assert "MARKET_CI_42.RAW." in sql
+        assert "MARKET.RAW." not in sql
+    copy_sql = cursor.calls[1][0]
+    assert "@MARKET_CI_42.RAW.BRONZE_DAILY_BARS" in copy_sql
+    assert "MARKET_CI_42.RAW.DAILY_BARS_PARQUET" in copy_sql
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "database",
+    [
+        "MARKET; DROP DATABASE MARKET",
+        "MARKET.RAW",
+        "123BAD",
+        "MARKET CI",
+    ],
+)
+def test_invalid_snowflake_database_raises_before_connect(
+    monkeypatch: pytest.MonkeyPatch, database: str
+) -> None:
+    monkeypatch.setenv("SNOWFLAKE_DATABASE", database)
+    _put_landing(row_count=1)
+    with patch.object(load_mod.snowflake.connector, "connect") as connect:
+        with pytest.raises(RuntimeError, match="SNOWFLAKE_DATABASE"):
+            copy_daily_bars(FRIDAY)
+        connect.assert_not_called()
+
+
 def test_missing_snowflake_setting_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SNOWFLAKE_ACCOUNT", raising=False)
     with mock_aws():
@@ -523,3 +575,121 @@ def test_bootstrap_locks_loader_names() -> None:
     assert "GRANT ROLE LOADER TO USER LOADER_USER" in text
     assert "<warehouse>" not in text
     assert "<loader-user>" not in text
+
+
+def test_ci_role_quota_covers_integration_runs() -> None:
+    text = Path("snowflake/ci_role.sql").read_text(encoding="utf-8")
+    assert text.count("CREDIT_QUOTA = 5") == 2
+    assert "CREDIT_QUOTA = 2" not in text
+
+
+def test_ci_role_grants_clone_and_stage_usage() -> None:
+    text = Path("snowflake/ci_role.sql").read_text(encoding="utf-8")
+    assert "GRANT CREATE DATABASE ON ACCOUNT TO ROLE CI_READER;" not in text
+    assert "GRANT ROLE SYSADMIN TO USER CI_USER;" in text
+    assert "GRANT USAGE ON INTEGRATION MARKET_LAKE TO ROLE CI_READER;" in text
+    assert (
+        "GRANT USAGE ON STAGE MARKET.RAW.BRONZE_DAILY_BARS TO ROLE CI_READER;" in text
+    )
+    assert (
+        "GRANT USAGE ON FILE FORMAT MARKET.RAW.DAILY_BARS_PARQUET TO ROLE CI_READER;"
+        in text
+    )
+
+
+def test_ci_workflow_runs_snowflake_integration_on_clone() -> None:
+    text = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "snowflake-integration:" in text
+    assert "CLONE_DB" in text
+    assert "CLONE MARKET" in text
+    assert "dbt build" in text
+    assert "dbt source freshness" in text
+    assert "DROP DATABASE IF EXISTS" in text
+    assert "if: always()" in text
+    assert "SNOWFLAKE_ROLE: SYSADMIN" in text
+    assert "RAW.DAILY_BARS TO ROLE CI_READER" in text
+    assert "CREATE OR REPLACE SCHEMA" in text
+    assert '"massive_schema_canary"' in text
+
+
+def test_canary_dag_validates_without_writes() -> None:
+    text = Path("dags/massive_schema_canary.py").read_text(encoding="utf-8")
+    assert 'dag_id="massive_schema_canary"' in text
+    assert '"30 5 * * 2-6"' in text
+    assert "fetch_grouped_daily_bars" in text
+    assert "validate_bars_schema" in text
+    assert "load_local_env()" in text
+    assert "import boto3" not in text
+    assert "snowflake.connector" not in text
+    assert "upload_partition" not in text
+    assert "subprocess" not in text
+    assert "copy_daily_bars" not in text
+
+
+def test_dbt_data_quality_and_freshness_wiring() -> None:
+    sources = Path("transform/models/sources.yml").read_text(encoding="utf-8")
+    assert (
+        """          - name: trade_date
+            description: Loaded market date (informational primary key).
+            tests:
+              - unique
+              - not_null"""
+        in sources
+    )
+    assert (
+        """          - name: row_count
+            description: Rows copied for that date; 0 on a closed day.
+            tests:
+              - not_null"""
+        in sources
+    )
+    assert (
+        """          - name: extracted_at
+            description: Manifest clock, UTC.
+            tests:
+              - not_null"""
+        in sources
+    )
+    assert (
+        """          - name: api_status
+            description: API status from the manifest.
+            tests:
+              - not_null"""
+        in sources
+    )
+
+    reconciliation = Path("transform/tests/raw_daily_bars_loads_reconciliation.sql")
+    completeness = Path("transform/tests/staging_quarantine_completeness.sql")
+    threshold = Path("transform/tests/quarantine_threshold.sql")
+    assert reconciliation.is_file()
+    assert completeness.is_file()
+    assert threshold.is_file()
+
+    reconciliation_sql = reconciliation.read_text(encoding="utf-8")
+    completeness_sql = completeness.read_text(encoding="utf-8")
+    threshold_sql = threshold.read_text(encoding="utf-8")
+    assert "severity = 'warn'" not in reconciliation_sql
+    assert "severity = 'warn'" not in completeness_sql
+    assert "severity = 'warn'" in threshold_sql
+    assert "MARKET." not in reconciliation_sql
+    assert "MARKET." not in completeness_sql
+    assert "MARKET." not in threshold_sql
+
+    daily = Path("dags/daily_market_bars.py").read_text(encoding="utf-8")
+    backfill = Path("dags/backfill_market_bars.py").read_text(encoding="utf-8")
+    assert '"source", "freshness"' in daily
+    assert '"source", "freshness"' in backfill
+
+
+def test_dag_alerts_use_smtp_callbacks_not_deprecated_email() -> None:
+    for name in (
+        "daily_market_bars.py",
+        "backfill_market_bars.py",
+        "massive_schema_canary.py",
+    ):
+        text = Path("dags", name).read_text(encoding="utf-8")
+        assert '"on_failure_callback": failure_callbacks()' in text
+        assert "email_on_failure" not in text
+    env_example = Path(".env.example").read_text(encoding="utf-8")
+    assert "ALERT_EMAIL_TO=" in env_example
+    assert "AIRFLOW_CONN_SMTP_DEFAULT=" in env_example

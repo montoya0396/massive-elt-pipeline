@@ -1,6 +1,6 @@
 # US Equity Daily Bars
 
-Daily US equity bars in a medallion warehouse. One grouped request to the Massive API (formerly Polygon) returns every US listed stock for a session. The extract writes that payload to S3 as Parquet plus a manifest. Snowflake `MARKET.RAW` is the loaded copy. dbt rebuilds silver in `MARKET.STAGING` and a star schema in `MARKET.MARTS` from RAW. Airflow runs extract, then load, then `dbt build`.
+Daily US equity bars in a medallion warehouse. One grouped request to the Massive API (formerly Polygon) returns every US listed stock for a session. The extract writes that payload to S3 as Parquet plus a manifest. Snowflake `MARKET.RAW` is the loaded copy. dbt rebuilds silver in `MARKET.STAGING` and a star schema in `MARKET.MARTS` from RAW. Airflow runs extract, then load, then `dbt build` and `dbt source freshness`.
 
 The grain is one row per ticker per trade date. Prices are unadjusted. OTC names are excluded. The natural key is the ticker plus the trade date. S3 keeps the vendor payload, and each dbt build reapplies the current marts definition to all of RAW. A load replaces one market date and leaves the others in place.
 
@@ -177,7 +177,18 @@ A zero open still produces `dollar_change_from_open`. A zero prior close still p
 
 ## Orchestration
 
-`daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` once.
+`daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` and `dbt source freshness` once. `massive_schema_canary` runs at 05:30 America/New_York, Tuesday through Saturday, validates the live Massive payload schema for the date `daily_market_bars` will process, and writes nothing.
+
+## Alerts
+
+A task that still fails after retries emails `ALERT_EMAIL_TO`. New Massive fields and dbt `warn` results send a warning email and do not fail the task. Alerting is off when `ALERT_EMAIL_TO` is blank. Recipients may be comma-separated.
+
+Gmail SMTP uses an app password and STARTTLS on port 587 (`disable_ssl` true, `disable_tls` false):
+
+```text
+ALERT_EMAIL_TO=you@example.com
+AIRFLOW_CONN_SMTP_DEFAULT={"conn_type": "smtp", "host": "smtp.gmail.com", "port": 587, "login": "you@gmail.com", "password": "<16-char app password>", "extra": {"from_email": "you@gmail.com", "disable_ssl": true, "disable_tls": false}}
+```
 
 ## Scope
 

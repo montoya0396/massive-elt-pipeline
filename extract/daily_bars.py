@@ -29,6 +29,8 @@ EMPTY_BARS_SCHEMA = pa.schema(
         pa.field("n", pa.int64()),
     ]
 )
+# vw and n may be absent from every bar. Other standard keys may not.
+_OPTIONAL_BAR_KEYS = frozenset({"vw", "n"})
 
 # adjusted is forced false. Massive adjusts for splits unless this is set,
 # and a later split would change history if those values were the raw file.
@@ -90,6 +92,60 @@ def fetch_grouped_daily_bars(trade_date: date) -> dict:
     return payload
 
 
+def _standard_value_ok(field: pa.Field, value: object) -> bool:
+    # bool is an int subclass. JSON true is not a price or a count.
+    if pa.types.is_string(field.type):
+        return type(value) is str
+    if pa.types.is_floating(field.type):
+        return type(value) in (int, float)
+    if pa.types.is_integer(field.type):
+        if type(value) is int:
+            return True
+        return type(value) is float and value.is_integer()
+    return False
+
+
+def validate_bars_schema(bars: list[dict]) -> list[str]:
+    # Empty is a closed day. A required key missing on only some bars
+    # stays null and is quarantined later. T and t are distinct keys.
+    if not bars:
+        return []
+
+    present: set[str] = set()
+    bad_types: dict[str, set[str]] = {}
+    for bar in bars:
+        present.update(bar)
+        for field in EMPTY_BARS_SCHEMA:
+            if field.name not in bar:
+                continue
+            value = bar[field.name]
+            if value is None:
+                continue
+            if not _standard_value_ok(field, value):
+                bad_types.setdefault(field.name, set()).add(type(value).__name__)
+
+    missing = [
+        field.name
+        for field in EMPTY_BARS_SCHEMA
+        if field.name not in present and field.name not in _OPTIONAL_BAR_KEYS
+    ]
+    problems: list[str] = []
+    if missing:
+        problems.append("missing required fields " + ", ".join(missing))
+    if bad_types:
+        ordered = [
+            f"{field.name} ({'/'.join(sorted(bad_types[field.name]))})"
+            for field in EMPTY_BARS_SCHEMA
+            if field.name in bad_types
+        ]
+        problems.append("wrong types for fields " + ", ".join(ordered))
+    if problems:
+        raise RuntimeError("schema drift: " + "; ".join(problems))
+
+    extra = present.difference(EMPTY_BARS_SCHEMA.names)
+    return sorted(extra)
+
+
 def build_bars_table(bars: list[dict]) -> pa.Table:
     # A closed session still gets a zero-row file with the standard raw keys,
     # so a weekend or holiday is different from a day the job never ran.
@@ -129,7 +185,7 @@ def upload_partition(
     return parquet_key, manifest_key
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> list[str]:
     load_local_env()
     parser = argparse.ArgumentParser(
         description="Land one US stock-market date of unadjusted daily bars on S3."
@@ -143,6 +199,7 @@ def main(argv: list[str] | None = None) -> None:
     bucket = s3_bucket()
 
     payload = fetch_grouped_daily_bars(args.trade_date)
+    new_fields = validate_bars_schema(payload["results"])
     extracted_at = datetime.now(UTC)
     table = build_bars_table(payload["results"])
     buffer = io.BytesIO()
@@ -161,6 +218,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     print(f"s3://{bucket}/{parquet_key} rows={table.num_rows}")
     print(f"s3://{bucket}/{manifest_key}")
+    if new_fields:
+        print(f"schema drift warning: new fields {new_fields}")
+    return new_fields
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 """Manual sequential backfill for a calendar date range.
 
 Walks start_date..end_date one day at a time (extract then load), then runs
-dbt build once. Never uses Airflow logical_date for market dates.
+dbt build and dbt source freshness once. Never uses Airflow logical_date
+for market dates.
 
 Do not run this DAG for a trade_date that the daily DAG is currently processing.
 If the loop fails mid-range, re-trigger with start_date at the failed date
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pendulum
 from airflow.sdk import Param, dag, task
+from alerts import dbt_warnings, failure_callbacks, send_warning
 from trade_dates import iter_trade_dates
 
 REPO_ROOT = Path("/opt/airflow/repo")
@@ -37,6 +39,7 @@ if not (REPO_ROOT / "transform").is_dir():
     default_args={
         "retries": 1,
         "retry_delay": timedelta(minutes=15),
+        "on_failure_callback": failure_callbacks(),
     },
     params={
         "start_date": Param(
@@ -69,9 +72,19 @@ def backfill_market_bars() -> None:
         from load.copy_daily_bars import copy_daily_bars
 
         load_local_env()
+        new_by_date: dict[str, list[str]] = {}
         for iso in date_isos:
-            main([iso])
+            new_fields = main([iso])
+            if new_fields:
+                new_by_date[iso] = new_fields
             copy_daily_bars(date.fromisoformat(iso))
+        if new_by_date:
+            send_warning(
+                "new Massive fields",
+                "\n".join(
+                    f"{iso}: {', '.join(fields)}" for iso, fields in new_by_date.items()
+                ),
+            )
         return len(date_isos)
 
     @task
@@ -82,6 +95,14 @@ def backfill_market_bars() -> None:
             cwd=transform_dir,
             check=True,
         )
+        subprocess.run(
+            ["dbt", "source", "freshness", "--profiles-dir", "."],
+            cwd=transform_dir,
+            check=True,
+        )
+        warnings = dbt_warnings(transform_dir / "target")
+        if warnings:
+            send_warning("dbt warnings", "\n".join(warnings))
 
     run_dbt(backfill_dates(validate_range()))
 
