@@ -366,7 +366,6 @@ jobs:
           import re
 
           import snowflake.connector
-          from snowflake.connector import DictCursor
 
           clone_db = os.environ.get("CLONE_DB", "").strip()
           bucket = os.environ.get("S3_BUCKET", "").strip()
@@ -402,13 +401,18 @@ jobs:
                   "STORAGE_INTEGRATION = MARKET_LAKE "
                   f"FILE_FORMAT = {clone_db}.RAW.DAILY_BARS_PARQUET"
               )
+              # Cloned STAGING/MARTS tables keep their LOADER owner, so dbt
+              # cannot replace them as CI_READER. Recreate both schemas empty
+              # before granting so dbt rebuilds fresh.
+              cursor.execute(f"CREATE OR REPLACE SCHEMA {clone_db}.STAGING")
+              cursor.execute(f"CREATE OR REPLACE SCHEMA {clone_db}.MARTS")
               cursor.execute(f"GRANT USAGE ON DATABASE {clone_db} TO ROLE CI_READER")
               cursor.execute(
-                  f"GRANT CREATE TABLE, CREATE VIEW ON SCHEMA {clone_db}.STAGING "
+                  f"GRANT USAGE, CREATE TABLE, CREATE VIEW ON SCHEMA {clone_db}.STAGING "
                   "TO ROLE CI_READER"
               )
               cursor.execute(
-                  f"GRANT CREATE TABLE, CREATE VIEW ON SCHEMA {clone_db}.MARTS "
+                  f"GRANT USAGE, CREATE TABLE, CREATE VIEW ON SCHEMA {clone_db}.MARTS "
                   "TO ROLE CI_READER"
               )
               cursor.execute(f"GRANT USAGE ON SCHEMA {clone_db}.RAW TO ROLE CI_READER")
@@ -428,23 +432,6 @@ jobs:
                   f"GRANT USAGE ON FILE FORMAT {clone_db}.RAW.DAILY_BARS_PARQUET "
                   "TO ROLE CI_READER"
               )
-              # Cloned staging/marts tables keep their SYSADMIN owner, so dbt
-              # cannot replace them as CI_READER. Drop them; dbt rebuilds fresh.
-              # SHOW is metadata-only and needs no active warehouse.
-              dict_cursor = connection.cursor(DictCursor)
-              for schema_name in ("STAGING", "MARTS"):
-                  dict_cursor.execute(f"SHOW TABLES IN SCHEMA {clone_db}.{schema_name}")
-                  for row in dict_cursor.fetchall():
-                      table_name = row["name"]
-                      cursor.execute(
-                          f'DROP TABLE {clone_db}.{schema_name}."{table_name}"'
-                      )
-                  dict_cursor.execute(f"SHOW VIEWS IN SCHEMA {clone_db}.{schema_name}")
-                  for row in dict_cursor.fetchall():
-                      view_name = row["name"]
-                      cursor.execute(
-                          f'DROP VIEW {clone_db}.{schema_name}."{view_name}"'
-                      )
           finally:
               connection.close()
           print(f"created clone {clone_db}", flush=True)
