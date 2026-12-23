@@ -1,6 +1,6 @@
 # US Equity Daily Bars
 
-Daily US equity bars in a medallion warehouse. One grouped request to the Massive API (formerly Polygon) returns every US listed stock for a session. The extract writes that payload to S3 as Parquet plus a manifest. Snowflake `MARKET.RAW` is the loaded copy. dbt rebuilds silver in `MARKET.STAGING` and a star schema in `MARKET.MARTS` from RAW. Airflow runs extract, then load, then `dbt build`.
+Daily US equity bars in a medallion warehouse. One grouped request to the Massive API (formerly Polygon) returns every US listed stock for a session. The extract writes that payload to S3 as Parquet plus a manifest. Snowflake `MARKET.RAW` is the loaded copy. dbt rebuilds silver in `MARKET.STAGING` and a star schema in `MARKET.MARTS` from RAW. Airflow runs extract, then load, then `dbt build` and `dbt source freshness`.
 
 The grain is one row per ticker per trade date. Prices are unadjusted. OTC names are excluded. The natural key is the ticker plus the trade date. S3 keeps the vendor payload, and each dbt build reapplies the current marts definition to all of RAW. A load replaces one market date and leaves the others in place.
 
@@ -177,7 +177,7 @@ A zero open still produces `dollar_change_from_open`. A zero prior close still p
 
 ## Orchestration
 
-`daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` once.
+`daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` and `dbt source freshness` once.
 
 ## Scope
 

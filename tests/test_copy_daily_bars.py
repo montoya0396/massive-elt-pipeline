@@ -609,3 +609,58 @@ def test_ci_workflow_runs_snowflake_integration_on_clone() -> None:
     assert "SNOWFLAKE_ROLE: SYSADMIN" in text
     assert "RAW.DAILY_BARS TO ROLE CI_READER" in text
     assert "INFORMATION_SCHEMA.TABLES" in text
+
+
+def test_dbt_data_quality_and_freshness_wiring() -> None:
+    sources = Path("transform/models/sources.yml").read_text(encoding="utf-8")
+    assert (
+        """          - name: trade_date
+            description: Loaded market date (informational primary key).
+            tests:
+              - unique
+              - not_null"""
+        in sources
+    )
+    assert (
+        """          - name: row_count
+            description: Rows copied for that date; 0 on a closed day.
+            tests:
+              - not_null"""
+        in sources
+    )
+    assert (
+        """          - name: extracted_at
+            description: Manifest clock, UTC.
+            tests:
+              - not_null"""
+        in sources
+    )
+    assert (
+        """          - name: api_status
+            description: API status from the manifest.
+            tests:
+              - not_null"""
+        in sources
+    )
+
+    reconciliation = Path("transform/tests/raw_daily_bars_loads_reconciliation.sql")
+    completeness = Path("transform/tests/staging_quarantine_completeness.sql")
+    threshold = Path("transform/tests/quarantine_threshold.sql")
+    assert reconciliation.is_file()
+    assert completeness.is_file()
+    assert threshold.is_file()
+
+    reconciliation_sql = reconciliation.read_text(encoding="utf-8")
+    completeness_sql = completeness.read_text(encoding="utf-8")
+    threshold_sql = threshold.read_text(encoding="utf-8")
+    assert "severity = 'warn'" not in reconciliation_sql
+    assert "severity = 'warn'" not in completeness_sql
+    assert "severity = 'warn'" in threshold_sql
+    assert "MARKET." not in reconciliation_sql
+    assert "MARKET." not in completeness_sql
+    assert "MARKET." not in threshold_sql
+
+    daily = Path("dags/daily_market_bars.py").read_text(encoding="utf-8")
+    backfill = Path("dags/backfill_market_bars.py").read_text(encoding="utf-8")
+    assert '"source", "freshness"' in daily
+    assert '"source", "freshness"' in backfill

@@ -74,6 +74,11 @@ def daily_market_bars() -> None:
             cwd=transform_dir,
             check=True,
         )
+        subprocess.run(
+            ["dbt", "source", "freshness", "--profiles-dir", "."],
+            cwd=transform_dir,
+            check=True,
+        )
 
     trade_date_iso = resolve_date()
     run_dbt(load_bars(extract_bars(trade_date_iso)))

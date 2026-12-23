@@ -82,6 +82,11 @@ def backfill_market_bars() -> None:
             cwd=transform_dir,
             check=True,
         )
+        subprocess.run(
+            ["dbt", "source", "freshness", "--profiles-dir", "."],
+            cwd=transform_dir,
+            check=True,
+        )
 
     run_dbt(backfill_dates(validate_range()))
 

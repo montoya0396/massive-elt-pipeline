@@ -53,13 +53,22 @@ sources:
         columns:
           - name: trade_date
             description: Loaded market date (informational primary key).
+            tests:
+              - unique
+              - not_null
           - name: row_count
             description: Rows copied for that date; 0 on a closed day.
+            tests:
+              - not_null
           - name: extracted_at
             description: Manifest clock, UTC.
+            tests:
+              - not_null
           - name: request_id
             description: API request id when present.
           - name: api_status
             description: API status from the manifest.
+            tests:
+              - not_null
           - name: loaded_at
             description: When the loader wrote this audit row.
