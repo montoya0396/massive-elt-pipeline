@@ -608,7 +608,7 @@ def test_ci_workflow_runs_snowflake_integration_on_clone() -> None:
     assert "if: always()" in text
     assert "SNOWFLAKE_ROLE: SYSADMIN" in text
     assert "RAW.DAILY_BARS TO ROLE CI_READER" in text
-    assert "INFORMATION_SCHEMA.TABLES" in text
+    assert "SHOW TABLES IN SCHEMA" in text
     assert '"massive_schema_canary"' in text
 
 

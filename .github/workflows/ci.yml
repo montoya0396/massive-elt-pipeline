@@ -366,6 +366,7 @@ jobs:
           import re
 
           import snowflake.connector
+          from snowflake.connector import DictCursor
 
           clone_db = os.environ.get("CLONE_DB", "").strip()
           bucket = os.environ.get("S3_BUCKET", "").strip()
@@ -429,20 +430,21 @@ jobs:
               )
               # Cloned staging/marts tables keep their SYSADMIN owner, so dbt
               # cannot replace them as CI_READER. Drop them; dbt rebuilds fresh.
-              cursor.execute(
-                  "SELECT TABLE_SCHEMA, TABLE_NAME "
-                  f"FROM {clone_db}.INFORMATION_SCHEMA.TABLES "
-                  "WHERE TABLE_SCHEMA IN ('STAGING', 'MARTS')"
-              )
-              for schema_name, table_name in cursor.fetchall():
-                  cursor.execute(f"DROP TABLE {clone_db}.{schema_name}.{table_name}")
-              cursor.execute(
-                  "SELECT TABLE_SCHEMA, VIEW_NAME "
-                  f"FROM {clone_db}.INFORMATION_SCHEMA.VIEWS "
-                  "WHERE TABLE_SCHEMA IN ('STAGING', 'MARTS')"
-              )
-              for schema_name, view_name in cursor.fetchall():
-                  cursor.execute(f"DROP VIEW {clone_db}.{schema_name}.{view_name}")
+              # SHOW is metadata-only and needs no active warehouse.
+              dict_cursor = connection.cursor(DictCursor)
+              for schema_name in ("STAGING", "MARTS"):
+                  dict_cursor.execute(f"SHOW TABLES IN SCHEMA {clone_db}.{schema_name}")
+                  for row in dict_cursor.fetchall():
+                      table_name = row["name"]
+                      cursor.execute(
+                          f'DROP TABLE {clone_db}.{schema_name}."{table_name}"'
+                      )
+                  dict_cursor.execute(f"SHOW VIEWS IN SCHEMA {clone_db}.{schema_name}")
+                  for row in dict_cursor.fetchall():
+                      view_name = row["name"]
+                      cursor.execute(
+                          f'DROP VIEW {clone_db}.{schema_name}."{view_name}"'
+                      )
           finally:
               connection.close()
           print(f"created clone {clone_db}", flush=True)
