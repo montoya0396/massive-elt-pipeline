@@ -177,7 +177,7 @@ A zero open still produces `dollar_change_from_open`. A zero prior close still p
 
 ## Orchestration
 
-`daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` and `dbt source freshness` once.
+`daily_market_bars` runs at 06:00 America/New_York, Tuesday through Saturday, and loads the previous New York calendar date. A run can pass a date explicitly. Airflow `logical_date` is not the market date. A weekday holiday still runs and lands an empty partition. `backfill_market_bars` walks an inclusive calendar range one date at a time, then runs `dbt build` and `dbt source freshness` once. `massive_schema_canary` runs at 05:30 America/New_York, Tuesday through Saturday, validates the live Massive payload schema for the date `daily_market_bars` will process, and writes nothing.
 
 ## Scope
 

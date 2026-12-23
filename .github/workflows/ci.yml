@@ -127,6 +127,7 @@ jobs:
               "daily_market_bars",
               "backfill_market_bars",
               "stack_health",
+              "massive_schema_canary",
           }
           bag = DagBag(dag_folder=dags_folder)
           failed = False

@@ -609,6 +609,21 @@ def test_ci_workflow_runs_snowflake_integration_on_clone() -> None:
     assert "SNOWFLAKE_ROLE: SYSADMIN" in text
     assert "RAW.DAILY_BARS TO ROLE CI_READER" in text
     assert "INFORMATION_SCHEMA.TABLES" in text
+    assert '"massive_schema_canary"' in text
+
+
+def test_canary_dag_validates_without_writes() -> None:
+    text = Path("dags/massive_schema_canary.py").read_text(encoding="utf-8")
+    assert 'dag_id="massive_schema_canary"' in text
+    assert '"30 5 * * 2-6"' in text
+    assert "fetch_grouped_daily_bars" in text
+    assert "validate_bars_schema" in text
+    assert "load_local_env()" in text
+    assert "import boto3" not in text
+    assert "snowflake.connector" not in text
+    assert "upload_partition" not in text
+    assert "subprocess" not in text
+    assert "copy_daily_bars" not in text
 
 
 def test_dbt_data_quality_and_freshness_wiring() -> None:
